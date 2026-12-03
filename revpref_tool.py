@@ -39,22 +39,7 @@ class RevealedPreferenceAnalyser:
                     if closure[k, j]:
                         closure[i, j] = True
         return closure
-
-    def warshall_sum(self, matrix):
-        """
-        Implements the Warshall-Floyd algorithm to find the longest path (maximum sum).
-        Returns:
-            np.ndarray: The updated matrix with the maximum path sums.
-        """
-        T = matrix.shape[0]
-        for k in range(T):
-            for i in range(T):
-                for j in range(T):
-                    if matrix[i, k] != -np.inf and matrix[k, j] != -np.inf:
-                        matrix[i, j] = min(matrix[i, j], matrix[i, k] + matrix[k, j])
-        return matrix
-
-
+        
     def _compute_relations(self, e: float = 1.0):
         """
         Internal method to compute the fundamental revealed preference relations.
