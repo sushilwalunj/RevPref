@@ -190,3 +190,4 @@ If a data file has problems, the program lists them with line numbers (the first
 ## License
 
 GNU Affero General Public License v3.0. See [LICENSE](LICENSE).
+
