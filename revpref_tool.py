@@ -9,13 +9,33 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import csv
+import re
 from pathlib import Path
 from typing import Dict, List, Tuple
 import numpy as np
 import openpyxl as oe
 
+# Expenditures that differ by no more than this fraction of the budget are treated as equal.
+DEFAULT_TOLERANCE = 1e-9
+# At most this many problems are listed when a data file is rejected.
+MAX_REPORTED_PROBLEMS = 10
+
+def find_data_problems(p: np.ndarray, q: np.ndarray) -> List[str]:
+    """Returns a description of every inadmissible entry in p and q."""
+    problems = []
+    for name, matrix in (("price", p), ("quantity", q)):
+        for t, g in np.argwhere(~np.isfinite(matrix)):
+            problems.append(f"observation {t+1}, good {g+1}: {name} is not a finite number")
+    for t, g in np.argwhere(p <= 0):
+        problems.append(f"observation {t+1}, good {g+1}: price must be greater than zero")
+    for t, g in np.argwhere(q < 0):
+        problems.append(f"observation {t+1}, good {g+1}: quantity must not be negative")
+    for t in np.flatnonzero(np.all(q == 0, axis=1)):
+        problems.append(f"observation {t+1}: all quantities are zero, so expenditure is zero")
+    return problems
+
 class RevealedPreferenceAnalyser:
-    def __init__(self, p: np.ndarray, q: np.ndarray):
+    def __init__(self, p: np.ndarray, q: np.ndarray, tolerance: float = DEFAULT_TOLERANCE):
         """
         Initializes the analyser with price and quantity data.
         """
@@ -23,6 +43,10 @@ class RevealedPreferenceAnalyser:
             raise ValueError("Price and quantity matrices must be 2D and have the same shape.")
         self.p = p.astype(float)
         self.q = q.astype(float)
+        problems = find_data_problems(self.p, self.q)
+        if problems:
+            raise ValueError("; ".join(problems[:MAX_REPORTED_PROBLEMS]))
+        self.tolerance = tolerance
         self.num_observations = p.shape[0]
         # Pre-compute relationships
         self._compute_relations()
@@ -32,14 +56,10 @@ class RevealedPreferenceAnalyser:
         n = relation_matrix.shape[0]
         closure = relation_matrix.copy().astype(bool)
         for k in range(n):
-            for i in range(n):
-                if not closure[i, k]:
-                    continue
-                for j in range(n):
-                    if closure[k, j]:
-                        closure[i, j] = True
+            # every row i that reaches k also reaches whatever k reaches
+            closure |= closure[:, k:k+1] & closure[k:k+1, :]
         return closure
-        
+
     def _compute_relations(self, e: float = 1.0):
         """
         Internal method to compute the fundamental revealed preference relations.
@@ -49,8 +69,11 @@ class RevealedPreferenceAnalyser:
             return
         expenditures = self.p @ self.q.T
         actual_expenditures = np.diag(expenditures) * e
-        self.DRP = (actual_expenditures[:, np.newaxis] >= expenditures).astype(bool)
-        self.P0 = ((actual_expenditures[:, np.newaxis] - expenditures) > 1e-9).astype(bool)
+        difference = actual_expenditures[:, np.newaxis] - expenditures
+        # The margin is relative to the budget, so rescaling prices does not change results.
+        margin = self.tolerance * np.diag(expenditures)[:, np.newaxis]
+        self.DRP = (difference >= -margin).astype(bool)
+        self.P0 = (difference > margin).astype(bool)
         self.RP = self._warshall(self.DRP)
         self.bundles_are_different = np.any(self.q[:, np.newaxis, :] != self.q[np.newaxis, :, :], axis=2)
 
@@ -89,7 +112,7 @@ class RevealedPreferenceAnalyser:
             e = (lower_bound + upper_bound) / 2.0
             if e == lower_bound or e == upper_bound: 
                 break
-            temp_analyser = RevealedPreferenceAnalyser(self.p, self.q)
+            temp_analyser = RevealedPreferenceAnalyser(self.p, self.q, self.tolerance)
             temp_analyser._compute_relations(e=e)
             if temp_analyser.check_garp() == 0:
                 lower_bound = e
@@ -118,39 +141,160 @@ def align_shapes(p: np.ndarray, q: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     if p.T.shape == q.T.shape: return p.T, q.T
     raise ValueError(f"Incompatible shapes: p{p.shape} vs q{q.shape}. Please transpose one of the matrices.")
 #For CSV Reading and conv. 
+def read_rows(filepath: Path) -> List[Tuple[int, List[str]]]:
+    """Reads a CSV file as (line number, cells) pairs, keeping blank rows."""
+    # utf-8-sig removes the byte order mark that Excel adds to "CSV UTF-8" files.
+    with filepath.open('r', newline='', encoding='utf-8-sig') as csvfile:
+        reader = csv.reader(csvfile)
+        return [(reader.line_num, [cell.strip() for cell in row]) for row in reader]
+
+def is_long_format(filepath: Path) -> bool:
+    """A long format file starts with a header row that names a subject_id column."""
+    try:
+        for _, row in read_rows(filepath):
+            if any(row):
+                return "subject_id" in [cell.lower() for cell in row]
+    except (OSError, UnicodeDecodeError, csv.Error):
+        pass  # the block parser reports the problem
+    return False
+
+def to_number(cell: str, where: str, problems: List[str]) -> float:
+    """Converts one cell to a number, recording why it cannot be used."""
+    if cell == "":
+        problems.append(f"{where}: missing value")
+    else:
+        try:
+            value = float(cell)
+            if np.isfinite(value):
+                return value
+            problems.append(f"{where}: '{cell}' is not a finite number")
+        except ValueError:
+            problems.append(f"{where}: '{cell}' is not a number")
+    return float("nan")
+
+def raise_if_problems(problems: List[str]) -> None:
+    if not problems: return
+    shown = problems[:MAX_REPORTED_PROBLEMS]
+    if len(problems) > len(shown):
+        shown.append(f"... and {len(problems) - len(shown)} more")
+    raise ValueError("\n   " + "\n   ".join(shown))
+
 def parse_and_detect_dimensions(filepath: Path,num_observations_per_subject: int ) -> Tuple[Dict[int, np.ndarray], int, int, int]:
     """Parses a CSV file, automatically detecting the number of subjects and goods."""
     try:
-        with filepath.open('r', newline='', encoding='utf-8') as csvfile:
-            reader = csv.reader(csvfile)
-            all_rows = [row for row in reader if any((field or "").strip() for field in row)]
+        # Rows that are empty or contain only commas separate groups of rows.
+        groups: List[list] = [[]]
+        for line_number, row in read_rows(filepath):
+            if any(row): groups[-1].append((line_number, row))
+            elif groups[-1]: groups.append([])
+        groups = [group for group in groups if group]
+        all_rows = [item for group in groups for item in group]
         if not all_rows: raise ValueError("CSV file is empty or contains only empty rows.")
-        total_data_rows, num_goods = len(all_rows), len(all_rows[0])
-        if total_data_rows % num_observations_per_subject != 0:
-            raise ValueError(
-                f"Total data rows ({total_data_rows}) is not divisible by "
-                f"observations per subject ({num_observations_per_subject})."
-            )
+        total_data_rows, num_goods = len(all_rows), len(all_rows[0][1])
+
+        problems: List[str] = []
+        values = np.full((total_data_rows, num_goods), np.nan)
+        for index, (line_number, row) in enumerate(all_rows):
+            where = f"line {line_number} (subject block {index // num_observations_per_subject + 1})"
+            if len(row) != num_goods:
+                problems.append(f"{where}: expected {num_goods} values, found {len(row)}")
+                continue
+            for g, cell in enumerate(row):
+                values[index, g] = to_number(cell, f"{where}, column {g+1}", problems)
+            if np.any(values[index] < 0):
+                problems.append(f"{where}: quantity must not be negative")
+            elif np.all(values[index] == 0):
+                problems.append(f"{where}: all quantities are zero, so expenditure is zero")
+        raise_if_problems(problems)
+
+        for group in groups:
+            if len(group) % num_observations_per_subject != 0:
+                raise ValueError(
+                    f"The block of rows starting on line {group[0][0]} has {len(group)} rows, "
+                    f"which is not a multiple of {num_observations_per_subject}. "
+                    "Check for missing or repeated rows."
+                )
         num_subjects = total_data_rows // num_observations_per_subject
         print(f"File read successfully. Detected {num_subjects} subjects and {num_goods} goods.")
         subjects_data: Dict[int, np.ndarray] = {}
         for i in range(num_subjects):
-            start_idx, end_idx = i * num_observations_per_subject, (i + 1) * num_observations_per_subject
-            block = all_rows[start_idx:end_idx]
-            try:
-                q_matrix = np.array([[float(x) for x in row] for row in block], dtype=float)
-            except Exception as exc:
-                raise ValueError(f"Invalid numeric data in subject block {i+1}: {exc}")
-            if q_matrix.shape != (num_observations_per_subject, num_goods):
-                raise ValueError(f"Inconsistent column count for subject {i+1}. Expected {num_goods}.")
-            subjects_data[i + 1] = q_matrix
+            start_idx = i * num_observations_per_subject
+            subjects_data[i + 1] = values[start_idx:start_idx + num_observations_per_subject]
         return subjects_data, num_observations_per_subject, num_goods, num_subjects
     except FileNotFoundError:
         print(f"Error: File '{filepath}' not found.")
         return {}, 0, 0, 0
-    except (ValueError, IndexError) as e:
+    except (OSError, ValueError, csv.Error) as e:
         print(f"Error processing CSV: {e}")
         return {}, 0, 0, 0
+
+def parse_long_format(filepath: Path) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """
+    Parses a CSV file with the header subject_id, observation, q1..qn, p1..pn.
+    Each subject may have its own prices and its own number of observations,
+    and rows may appear in any order. Returns {subject_id: (prices, quantities)}.
+    """
+    try:
+        rows = [(n, row) for n, row in read_rows(filepath) if any(row)]
+        header = [cell.lower() for cell in rows[0][1]]
+        num_goods = sum(1 for name in header if re.fullmatch(r"q\d+", name))
+        expected = (["subject_id", "observation"]
+                    + [f"q{g}" for g in range(1, num_goods + 1)]
+                    + [f"p{g}" for g in range(1, num_goods + 1)])
+        if num_goods == 0 or sorted(header) != sorted(expected):
+            raise ValueError("The header must be subject_id, observation, q1..qn, p1..pn "
+                             "with the same number of q and p columns.")
+        if len(rows) == 1: raise ValueError("The file has a header but no data rows.")
+        column = {name: i for i, name in enumerate(header)}
+
+        problems: List[str] = []
+        records: Dict[str, Dict[int, tuple]] = {}
+        for line_number, row in rows[1:]:
+            where = f"line {line_number}"
+            if len(row) != len(header):
+                problems.append(f"{where}: expected {len(header)} values, found {len(row)}")
+                continue
+            subject, observation = row[column["subject_id"]], row[column["observation"]]
+            if not subject:
+                problems.append(f"{where}: subject_id is missing"); continue
+            number = to_number(observation, f"{where}, observation", problems)
+            if not np.isfinite(number): continue
+            if number < 1 or number != int(number):
+                problems.append(f"{where}: observation must be a positive whole number"); continue
+            q_row = [to_number(row[column[f"q{g}"]], f"{where}, q{g}", problems) for g in range(1, num_goods + 1)]
+            p_row = [to_number(row[column[f"p{g}"]], f"{where}, p{g}", problems) for g in range(1, num_goods + 1)]
+            if any(value <= 0 for value in p_row):
+                problems.append(f"{where}: price must be greater than zero")
+            if any(value < 0 for value in q_row):
+                problems.append(f"{where}: quantity must not be negative")
+            elif all(value == 0 for value in q_row):
+                problems.append(f"{where}: all quantities are zero, so expenditure is zero")
+            seen = records.setdefault(subject, {})
+            if int(number) in seen:
+                problems.append(f"{where}: subject {subject}, observation {int(number)} "
+                                f"already appears on line {seen[int(number)][0]}")
+                continue
+            seen[int(number)] = (line_number, p_row, q_row)
+        raise_if_problems(problems)
+
+        subjects: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        for subject, observations in records.items():
+            order = sorted(observations)
+            subjects[subject] = (np.array([observations[t][1] for t in order]),
+                                 np.array([observations[t][2] for t in order]))
+        counts = [len(observations) for observations in records.values()]
+        print(f"File read successfully. Detected {len(subjects)} subjects and {num_goods} goods, "
+              f"with {min(counts)} to {max(counts)} observations per subject.")
+        gaps = [subject for subject, obs in records.items() if sorted(obs) != list(range(1, len(obs) + 1))]
+        if gaps:
+            print(f"Warning: observation numbers are not 1, 2, 3, ... for {len(gaps)} subject(s), "
+                  f"for example '{gaps[0]}'. Check for missing records.")
+        return subjects
+    except FileNotFoundError:
+        print(f"Error: File '{filepath}' not found.")
+    except (OSError, ValueError, IndexError, csv.Error) as e:
+        print(f"Error processing CSV: {e}")
+    return {}
 
 def save_results_to_excel(results: List[Dict], output_path: Path):
     """Saves analysis results to a styled Excel file."""
@@ -162,6 +306,9 @@ def save_results_to_excel(results: List[Dict], output_path: Path):
     ws.append(headers)
     for cell in ws[1]: cell.font = oe.styles.Font(bold=True)
     for res in results: ws.append(list(res.values()))
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            if isinstance(cell.value, str): cell.data_type = "s"  # never treat an ID as a formula
     for col in ws.columns:
         max_length = 0
         for cell in col:
@@ -184,7 +331,7 @@ def get_positive_integer(prompt: str) -> int:
         except ValueError:
             print("Invalid input. Please enter an integer.")
 
-def get_matrix_from_user(rows: int, cols: int, name: str) -> np.ndarray:
+def get_matrix_from_user(rows: int, cols: int, name: str, positive: bool = False) -> np.ndarray:
     """Prompts the user to enter a matrix of given dimensions (rows x cols)."""
     matrix = []
     print(f"\n--- Enter {name} Data ({rows} rows x {cols} columns) ---")
@@ -193,14 +340,18 @@ def get_matrix_from_user(rows: int, cols: int, name: str) -> np.ndarray:
             prompt = f"   Enter {name} for row {i+1} (space-separated {cols} values): "
             try:
                 row = [float(x) for x in input(prompt).split()]
-                if len(row) == cols: matrix.append(row); break
+                if len(row) != cols: print(f"Expected {cols} values but got {len(row)}."); continue
+                if not all(np.isfinite(row)): print("Values must be finite numbers."); continue
+                if positive and min(row) <= 0: print("Prices must be greater than zero."); continue
+                if min(row) < 0: print("Values must not be negative."); continue
+                matrix.append(row); break
             except ValueError: print("Invalid input. Please enter numbers only.")
     return np.array(matrix, dtype=float)
 
 def get_filepath(prompt: str, extension: str, must_exist: bool) -> Path:
     """Prompts for a filepath, validates it, and returns a Path object."""
     while True:
-        path_str = input(prompt)
+        path_str = input(prompt).strip().strip("\"'")
         if not path_str: print("File path cannot be empty."); continue
         path = Path(path_str).with_suffix(extension)
         if must_exist and not path.exists():
@@ -212,14 +363,17 @@ def run_single_subject_ui():
     print("\n--- Single Subject Analysis ---")
     num_obs = get_positive_integer("Enter the number of observations (rows): ")
     num_goods = get_positive_integer("Enter the number of goods (columns): ")
-    p = get_matrix_from_user(num_obs, num_goods, "prices")
+    p = get_matrix_from_user(num_obs, num_goods, "prices", positive=True)
     q = get_matrix_from_user(num_obs, num_goods, "quantities")
     try:
         p_aligned, q_aligned = align_shapes(p, q)
     except ValueError as e:
         print(f"Shape alignment error: {e}"); return
 
-    analyser = RevealedPreferenceAnalyser(p_aligned, q_aligned)
+    try:
+        analyser = RevealedPreferenceAnalyser(p_aligned, q_aligned)
+    except ValueError as e:
+        print(f"Data error: {e}"); return
     results = analyser.run_all_checks()
     print("\n--- Analysis Results ---")
     print(f"   - WARP Violations: {results['WARP_Violations']}")
@@ -231,21 +385,19 @@ def run_multi_subject_ui():
     """UI flow for analyzing multiple subjects with auto-detection."""
     print("\n--- Multiple Subject Analysis from CSV ---")
     csv_path = get_filepath("Enter source CSV file path for quantities: ", ".csv", must_exist=True)
-    num_obs_per_subject = get_positive_integer("Enter the number of observations (rows) per subject: ")
-    subjects_q_data, num_obs, num_goods, _ = parse_and_detect_dimensions(csv_path, num_obs_per_subject)
-    if not subjects_q_data: print("\nAnalysis aborted due to CSV parsing errors."); return
-    print("\n--- Enter price matrix P (same for all subjects) ---")
-    p_input = get_matrix_from_user(num_obs, num_goods, "prices (P)")
-    aligned_subjects: Dict[int, np.ndarray] = {}
-    p_aligned_global = p_input.copy()
-    for sid, q_matrix in subjects_q_data.items():
-        try:
-            p_aligned, q_aligned = align_shapes(p_aligned_global, q_matrix)
-            p_aligned_global = p_aligned
-            aligned_subjects[sid] = q_aligned
-        except ValueError as e:
-            print(f"Subject {sid}: {e} - skipping this subject."); continue
-    if not aligned_subjects: print("\nNo data to analyze. Aborting."); return
+    long_format = is_long_format(csv_path)
+    # subject_id -> (price matrix, quantity matrix)
+    subjects: Dict = {}
+    if long_format:
+        subjects = parse_long_format(csv_path)
+    else:
+        num_obs_per_subject = get_positive_integer("Enter the number of observations (rows) per subject: ")
+        subjects_q_data, num_obs, num_goods, _ = parse_and_detect_dimensions(csv_path, num_obs_per_subject)
+        if subjects_q_data:
+            print("\n--- Enter price matrix P (same for all subjects) ---")
+            p_input = get_matrix_from_user(num_obs, num_goods, "prices (P)", positive=True)
+            subjects = {sid: align_shapes(p_input, q_matrix) for sid, q_matrix in subjects_q_data.items()}
+    if not subjects: print("\nAnalysis aborted due to CSV parsing errors."); return
     excel_path = get_filepath("Enter target Excel file name to save results: ", ".xlsx", must_exist=False)
     all_results = []
     print("\nAnalyzing data...")
@@ -253,19 +405,15 @@ def run_multi_subject_ui():
     print(header)
     print("-" * len(header))
 
-    for subject_id, q_matrix in aligned_subjects.items():
-        analyser = RevealedPreferenceAnalyser(p_aligned_global, q_matrix)
-        res = analyser.run_all_checks()
-        
+    for subject_id, (p_matrix, q_matrix) in subjects.items():
+        res = RevealedPreferenceAnalyser(p_matrix, q_matrix).run_all_checks()
+
         print(f"{subject_id:<10} | {res['WARP_Violations']:<7} | {res['SARP_Violations']:<7} | {res['GARP_Violations']:<7} | {res['CCEI_Score']:<7.4f}")
 
-        all_results.append({
-            'Subject_ID': subject_id,
-            'WARP_Violations': res['WARP_Violations'],
-            'SARP_Violations': res['SARP_Violations'],
-            'GARP_Violations': res['GARP_Violations'],
-            'CCEI_Score': res['CCEI_Score'],
-        })
+        record = {'Subject_ID': subject_id}
+        if long_format: record['Observations'] = len(q_matrix)
+        record.update(res)
+        all_results.append(record)
     save_results_to_excel(all_results, excel_path)
 
 def main_menu():
